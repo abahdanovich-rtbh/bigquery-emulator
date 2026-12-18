@@ -111,11 +111,11 @@ func (r *Repository) CreateTable(ctx context.Context, tx *connection.Tx, table *
 	if ref == nil {
 		return fmt.Errorf("TableReference is nil")
 	}
+	if err := validateFieldNames(table.Schema.Fields); err != nil {
+		return err
+	}
 	fields := make([]string, 0, len(table.Schema.Fields))
 	for _, field := range table.Schema.Fields {
-		if err := validateIdent("column", field.Name); err != nil {
-			return err
-		}
 		fields = append(fields, fmt.Sprintf("`%s` %s", escapeIdent(field.Name), r.encodeSchemaField(field)))
 	}
 	tablePath, err := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
@@ -162,12 +162,29 @@ func (r *Repository) CreateView(ctx context.Context, tx *connection.Tx, table *b
 	return nil
 }
 
+// validateFieldNames applies validateIdent to every column name and, since
+// encodeSchemaField embeds them in the same statement, to every nested
+// RECORD field name.
+func validateFieldNames(fields []*bigqueryv2.TableFieldSchema) error {
+	for _, field := range fields {
+		if err := validateIdent("column", field.Name); err != nil {
+			return err
+		}
+		if err := validateFieldNames(field.Fields); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Repository) encodeSchemaField(field *bigqueryv2.TableFieldSchema) string {
 	var elem string
 	if field.Type == "RECORD" {
 		types := make([]string, 0, len(field.Fields))
 		for _, f := range field.Fields {
-			types = append(types, fmt.Sprintf("%s %s", f.Name, r.encodeSchemaField(f)))
+			// Quoted like a top-level column: a nested field may be named
+			// after a GoogleSQL keyword, such as `hash`.
+			types = append(types, fmt.Sprintf("`%s` %s", escapeIdent(f.Name), r.encodeSchemaField(f)))
 		}
 		elem = fmt.Sprintf("STRUCT<%s>", strings.Join(types, ","))
 	} else {

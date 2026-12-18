@@ -4907,3 +4907,91 @@ func TestInUnnestTypedArrayParam(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateTableWithKeywordNestedField checks that a RECORD field named
+// after a GoogleSQL keyword can be created, written and read. The field name
+// used to be embedded unquoted in the table's STRUCT type, so creation failed
+// with `Syntax error: Expected ">" but got keyword HASH`.
+func TestCreateTableWithKeywordNestedField(t *testing.T) {
+	const (
+		projectID = "test"
+		datasetID = "dataset1"
+		tableID   = "advertisers"
+	)
+	ctx := context.Background()
+
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.Load(server.StructSource(types.NewProject(projectID, types.NewDataset(datasetID)))); err != nil {
+		t.Fatal(err)
+	}
+	testServer := bqServer.TestServer()
+	defer func() {
+		testServer.Close()
+		bqServer.Close()
+	}()
+
+	client, err := bigquery.NewClient(ctx, projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	table := client.Dataset(datasetID).Table(tableID)
+	if err := table.Create(ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{
+				Name:     "groups",
+				Type:     bigquery.RecordFieldType,
+				Repeated: true,
+				Schema: bigquery.Schema{
+					{Name: "hash", Type: bigquery.StringFieldType},
+					{
+						Name: "limits",
+						Type: bigquery.RecordFieldType,
+						Schema: bigquery.Schema{
+							{Name: "order", Type: bigquery.IntegerFieldType},
+						},
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("create table failed: %v", err)
+	}
+
+	type limits struct {
+		Order int64 `bigquery:"order"`
+	}
+	type group struct {
+		Hash   string `bigquery:"hash"`
+		Limits limits `bigquery:"limits"`
+	}
+	type advertiser struct {
+		ID     int64   `bigquery:"id"`
+		Groups []group `bigquery:"groups"`
+	}
+	if err := table.Inserter().Put(ctx, []*advertiser{
+		{ID: 1, Groups: []group{{Hash: "abc", Limits: limits{Order: 7}}}},
+	}); err != nil {
+		t.Fatalf("insert failed: %v", err)
+	}
+
+	it, err := client.Query("SELECT id, g.`hash` FROM dataset1.advertisers, UNNEST(`groups`) AS g").Read(ctx)
+	if err != nil {
+		t.Fatalf("query failed: %v", err)
+	}
+	var row []bigquery.Value
+	if err := it.Next(&row); err != nil {
+		t.Fatal(err)
+	}
+	if row[0] != int64(1) || row[1] != "abc" {
+		t.Errorf("got %v, want [1 abc]", row)
+	}
+}
