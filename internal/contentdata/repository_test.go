@@ -3,6 +3,8 @@ package contentdata
 import (
 	"strings"
 	"testing"
+
+	bigqueryv2 "google.golang.org/api/bigquery/v2"
 )
 
 func TestValidateIdent(t *testing.T) {
@@ -81,5 +83,48 @@ func TestEscapeIdent(t *testing.T) {
 	}
 	if got := escapeIdent("a`b"); !strings.Contains(got, "``") {
 		t.Errorf("escapeIdent(a`b) = %q, want a doubled backtick", got)
+	}
+}
+
+func TestEncodeSchemaField_QuotesNestedFieldNames(t *testing.T) {
+	r := NewRepository()
+	field := &bigqueryv2.TableFieldSchema{
+		Name: "groups",
+		Type: "RECORD",
+		Mode: "REPEATED",
+		Fields: []*bigqueryv2.TableFieldSchema{
+			{Name: "hash", Type: "STRING"},
+			{
+				Name: "limits",
+				Type: "RECORD",
+				Fields: []*bigqueryv2.TableFieldSchema{
+					{Name: "order", Type: "INTEGER"},
+				},
+			},
+		},
+	}
+	want := "ARRAY<STRUCT<`hash` STRING,`limits` STRUCT<`order` INT64>>>"
+	if got := r.encodeSchemaField(field); got != want {
+		t.Errorf("encodeSchemaField = %q, want %q", got, want)
+	}
+}
+
+func TestValidateFieldNames(t *testing.T) {
+	nested := func(name string) []*bigqueryv2.TableFieldSchema {
+		return []*bigqueryv2.TableFieldSchema{{
+			Name: "outer",
+			Type: "RECORD",
+			Fields: []*bigqueryv2.TableFieldSchema{{
+				Name:   "inner",
+				Type:   "RECORD",
+				Fields: []*bigqueryv2.TableFieldSchema{{Name: name, Type: "STRING"}},
+			}},
+		}}
+	}
+	if err := validateFieldNames(nested("hash")); err != nil {
+		t.Errorf("validateFieldNames(hash) returned error, want nil: %v", err)
+	}
+	if err := validateFieldNames(nested("x` STRING>>); DROP TABLE t; --")); err == nil {
+		t.Error("validateFieldNames accepted a nested field name holding a backtick")
 	}
 }
