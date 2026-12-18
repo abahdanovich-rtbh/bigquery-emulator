@@ -4797,3 +4797,113 @@ func TestExportDataStatement(t *testing.T) {
 		}
 	})
 }
+
+// TestInUnnestTypedArrayParam checks that the elements of an ARRAY parameter
+// reach the query with their declared type. The REST API sends every scalar as a JSON string, so an element left
+// unconverted makes the analyzer see ARRAY<STRING> and reject
+// `int_col IN UNNEST(@ids)` with "No matching signature for operator IN
+// UNNEST for argument types: INT64, ARRAY<STRING>".
+func TestInUnnestTypedArrayParam(t *testing.T) {
+	const (
+		projectID = "test"
+		datasetID = "dataset1"
+		tableID   = "campaigns"
+	)
+	ctx := context.Background()
+
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.Load(server.StructSource(types.NewProject(
+		projectID,
+		types.NewDataset(
+			datasetID,
+			types.NewTable(
+				tableID,
+				[]*types.Column{
+					types.NewColumn("id", types.INTEGER),
+					types.NewColumn("active", types.BOOLEAN),
+					types.NewColumn("score", types.FLOAT),
+				},
+				types.Data{
+					{"id": 1, "active": true, "score": 0.5},
+					{"id": 2, "active": false, "score": 1.5},
+					{"id": 3, "active": true, "score": 2.5},
+				},
+			),
+		),
+	))); err != nil {
+		t.Fatal(err)
+	}
+
+	testServer := bqServer.TestServer()
+	defer func() {
+		testServer.Close()
+		bqServer.Close()
+	}()
+
+	client, err := bigquery.NewClient(ctx, projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ids := func(t *testing.T, sql string, params ...bigquery.QueryParameter) []int64 {
+		t.Helper()
+		q := client.Query(sql)
+		q.Parameters = params
+		it, err := q.Read(ctx)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		got := []int64{}
+		for {
+			var row []bigquery.Value
+			if err := it.Next(&row); err != nil {
+				if err == iterator.Done {
+					break
+				}
+				t.Fatal(err)
+			}
+			got = append(got, row[0].(int64))
+		}
+		return got
+	}
+
+	for _, tc := range []struct {
+		name  string
+		sql   string
+		param bigquery.QueryParameter
+		want  []int64
+	}{
+		{
+			"int64 array",
+			`SELECT id FROM dataset1.campaigns WHERE id IN UNNEST(@ids) ORDER BY id`,
+			bigquery.QueryParameter{Name: "ids", Value: []int64{1, 3}},
+			[]int64{1, 3},
+		},
+		{
+			"bool array",
+			`SELECT id FROM dataset1.campaigns WHERE active IN UNNEST(@flags) ORDER BY id`,
+			bigquery.QueryParameter{Name: "flags", Value: []bool{false}},
+			[]int64{2},
+		},
+		{
+			"float64 array",
+			`SELECT id FROM dataset1.campaigns WHERE score IN UNNEST(@scores) ORDER BY id`,
+			bigquery.QueryParameter{Name: "scores", Value: []float64{0.5, 2.5}},
+			[]int64{1, 3},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ids(t, tc.sql, tc.param)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -194,16 +194,6 @@ func (r *Repository) Query(ctx context.Context, tx *connection.Tx, projectID, da
 		if err != nil {
 			return nil, err
 		}
-		// The BigQuery REST API encodes every scalar parameter as a
-		// JSON string, regardless of its declared type. The accompanying
-		// ParameterType.Type ("INT64", "BOOL", "FLOAT64", ...) is the
-		// only signal of what Go type the analyzer needs. Predecessor
-		// drivers were lenient about implicit STRING -> INT64 coercion;
-		// googlesqlite follows the GoogleSQL spec and refuses, so coerce
-		// here instead.
-		if param.ParameterType != nil {
-			value = coerceScalarParameterValue(value, param.ParameterType.Type)
-		}
 		if param.Name != "" {
 			values = append(values, sql.Named(param.Name, value))
 		} else {
@@ -322,8 +312,8 @@ func emptyTypedArray(arrayType *bigqueryv2.QueryParameterType) interface{} {
 }
 
 // coerceScalarParameterValue converts the JSON-string representation
-// of a scalar query parameter into the Go type that matches the
-// declared BigQuery parameter type. Returns the original value
+// of a scalar query parameter, ARRAY element or STRUCT field into the
+// Go type that matches its declared BigQuery type. Returns the original value
 // untouched for non-scalar shapes (already converted by
 // queryParameterValueToGoValue) and for unknown / unhandled type
 // names so the caller can fall back to the analyzer's undeclared
@@ -454,6 +444,15 @@ func (r *Repository) queryParameterValueToGoValue(ptype *bigqueryv2.QueryParamet
 			st[k] = elem
 		}
 		return st, nil
+	}
+	// The BigQuery REST API encodes every scalar as a JSON string, regardless
+	// of its declared type, whether it is the parameter itself, an ARRAY
+	// element or a STRUCT field. The declared type ("INT64", "BOOL", ...) is
+	// the only signal of what Go type the analyzer needs. Predecessor drivers
+	// were lenient about implicit STRING -> INT64 coercion; googlesqlite
+	// follows the GoogleSQL spec and refuses, so coerce every leaf here.
+	if ptype != nil {
+		return coerceScalarParameterValue(value.Value, ptype.Type), nil
 	}
 	return value.Value, nil
 }

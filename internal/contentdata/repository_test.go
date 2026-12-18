@@ -1,8 +1,11 @@
 package contentdata
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+
+	bigqueryv2 "google.golang.org/api/bigquery/v2"
 )
 
 func TestValidateIdent(t *testing.T) {
@@ -82,4 +85,76 @@ func TestEscapeIdent(t *testing.T) {
 	if got := escapeIdent("a`b"); !strings.Contains(got, "``") {
 		t.Errorf("escapeIdent(a`b) = %q, want a doubled backtick", got)
 	}
+}
+
+func TestQueryParameterValueToGoValue_TypedLeaves(t *testing.T) {
+	r := NewRepository()
+	scalar := func(typ string) *bigqueryv2.QueryParameterType {
+		return &bigqueryv2.QueryParameterType{Type: typ}
+	}
+	array := func(typ string, values ...string) (*bigqueryv2.QueryParameterType, *bigqueryv2.QueryParameterValue) {
+		elems := make([]*bigqueryv2.QueryParameterValue, 0, len(values))
+		for _, v := range values {
+			elems = append(elems, &bigqueryv2.QueryParameterValue{Value: v})
+		}
+		return &bigqueryv2.QueryParameterType{Type: "ARRAY", ArrayType: scalar(typ)},
+			&bigqueryv2.QueryParameterValue{ArrayValues: elems}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		typ    string
+		values []string
+		want   []interface{}
+	}{
+		{"int64 elements", "INT64", []string{"1", "2"}, []interface{}{int64(1), int64(2)}},
+		{"bool elements", "BOOL", []string{"true", "false"}, []interface{}{true, false}},
+		{"float64 elements", "FLOAT64", []string{"1.5"}, []interface{}{1.5}},
+		{"string elements", "STRING", []string{"1", "true"}, []interface{}{"1", "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ptype, value := array(tc.typ, tc.values...)
+			got, err := r.queryParameterValueToGoValue(ptype, value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("struct fields", func(t *testing.T) {
+		ptype := &bigqueryv2.QueryParameterType{
+			Type: "STRUCT",
+			StructTypes: []*bigqueryv2.QueryParameterTypeStructTypes{
+				{Name: "n", Type: scalar("INT64")},
+				{Name: "s", Type: scalar("STRING")},
+			},
+		}
+		value := &bigqueryv2.QueryParameterValue{
+			StructValues: map[string]bigqueryv2.QueryParameterValue{
+				"n": {Value: "7"},
+				"s": {Value: "7"},
+			},
+		}
+		got, err := r.queryParameterValueToGoValue(ptype, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]interface{}{"n": int64(7), "s": "7"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("scalar parameter", func(t *testing.T) {
+		got, err := r.queryParameterValueToGoValue(scalar("INT64"), &bigqueryv2.QueryParameterValue{Value: "42"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != int64(42) {
+			t.Errorf("got %#v, want int64(42)", got)
+		}
+	})
 }
